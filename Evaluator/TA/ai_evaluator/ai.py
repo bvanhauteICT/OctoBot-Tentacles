@@ -28,6 +28,7 @@ import octobot_trading.api as trading_api
 import octobot_services.api as services_api
 import octobot_services.errors as services_errors
 import tentacles.Services.Services_bases
+from tentacles.Evaluator.TA.ai_evaluator.signal_cache_loader import SignalCacheLoader
 
 
 def _get_gpt_service():
@@ -79,6 +80,7 @@ class GPTEvaluator(evaluators.TAEvaluator):
         self.allow_reevaluations = os_util.parse_boolean_environment_var(self.ALLOW_GPT_REEVALUATION_ENV, "True")
         self.gpt_tokens_limit = _get_gpt_service().NO_TOKEN_LIMIT_VALUE
         self.services_config = None
+        self.signal_cache_loader = None
 
     def enable_reevaluation(self) -> bool:
         """
@@ -100,10 +102,26 @@ class GPTEvaluator(evaluators.TAEvaluator):
         :return: the filled user input configuration
         """
         self.is_backtesting = self._is_in_backtesting()
-        if self.is_backtesting and not _get_gpt_service().BACKTESTING_ENABLED:
-            self.logger.error(f"{self.get_name()} is disabled in backtesting. It will only emit neutral evaluations")
+        if self.is_backtesting:
+            self._try_load_signal_cache()
+            if self.signal_cache_loader is not None:
+                self.logger.info("GPT signal cache loaded — enabling GPT evaluator for backtesting")
+                self.is_backtesting = False
+            elif not _get_gpt_service().BACKTESTING_ENABLED:
+                self.logger.error(f"{self.get_name()} is disabled in backtesting. It will only emit neutral evaluations")
         await self._init_GPT_models()
         return await super().load_and_save_user_inputs(bot_id)
+
+    def _try_load_signal_cache(self):
+        """Try to load a pre-generated signal cache file for backtesting."""
+        cache_file = SignalCacheLoader.find_cache_file(logger=self.logger)
+        if cache_file:
+            self.signal_cache_loader = SignalCacheLoader(logger=self.logger)
+            load_success = self.signal_cache_loader.load(cache_file)
+            if load_success:
+                self.logger.info(f"Signal cache loaded: {cache_file}")
+            else:
+                self.signal_cache_loader = None
 
     def init_user_inputs(self, inputs: dict) -> None:
         self.indicator = self.UI.user_input(
@@ -185,6 +203,18 @@ class GPTEvaluator(evaluators.TAEvaluator):
             if self._check_timeframe(time_frame):
                 try:
                     candle_time = candle[commons_enums.PriceIndexes.IND_PRICE_TIME.value]
+                    # Use signal cache if available (backtesting)
+                    if self.signal_cache_loader is not None:
+                        cached_eval_note = self.signal_cache_loader.lookup(time_frame, candle_time)
+                        if cached_eval_note is not None:
+                            self.eval_note = cached_eval_note
+                            await self.evaluation_completed(
+                                cryptocurrency, symbol, time_frame,
+                                eval_time=evaluators_util.get_eval_time(
+                                    full_candle=candle, time_frame=time_frame
+                                ),
+                            )
+                            return
                     computed_data = self.call_indicator(candle_data)
                     formatted_data = self.get_formatted_data(computed_data)
                     prediction = await self.ask_gpt(self.PREPROMPT, formatted_data, symbol, time_frame, candle_time) \
